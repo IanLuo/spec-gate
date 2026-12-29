@@ -19,12 +19,12 @@ export interface GitResult {
 export class Git {
   constructor(readonly repo: string) {}
 
-  run(args: string[]): GitResult {
+  run(args: string[], extraEnv?: Record<string, string>): GitResult {
     const proc = Bun.spawnSync({
       cmd: ['git', '-C', this.repo, ...args],
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...(extraEnv ?? {}) },
     });
     return {
       status: proc.exitCode ?? 1,
