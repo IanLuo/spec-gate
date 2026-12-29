@@ -4,6 +4,7 @@ import { VERSION } from './version';
 import { evaluatePointers, formatPointersHuman, type PointersReport } from './pointers';
 import { buildMatrix, formatMatrixHuman, matrixErrorReport, type MatrixReport } from './matrix';
 import { verify, formatVerifyHuman, verifyErrorReport } from './verify';
+import { publish, formatPublishHuman, publishErrorReport } from './publish';
 
 export { VERSION };
 
@@ -14,30 +15,42 @@ Usage:
   spec-gate pointers --base <ref> [--repo <path>] [--json]
   spec-gate matrix --base <ref> --head <ref> [--repo <path>] [--json]
   spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]
+  spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verification-records] [--json]
 
 Exit codes:
   0  clean / ok
   1  not clean (pointers: stale or unresolved pointer; matrix: built with defects or unbound checks; verify: not clean, record written)
-  2  could not run (bad arguments, not a git repo, bad ref, manifest parse error, merge conflict, existing run.json, invalid --not-impacted file, write failure)
+  2  could not run (bad arguments, not a git repo, bad ref, manifest parse error, merge conflict, existing run.json, invalid --not-impacted file, write failure; publish: missing/invalid run dir or log, evidence already on branch, remote/fetch failure, rejected push)
 `;
 
-type ValueFlag = '--base' | '--head' | '--repo' | '--out' | '--not-impacted';
+type ValueFlag = '--base' | '--head' | '--repo' | '--out' | '--not-impacted' | '--remote' | '--branch';
 
 const COMMAND_FLAGS: Record<string, Set<string>> = {
   pointers: new Set(['--base', '--repo', '--json']),
   matrix: new Set(['--base', '--head', '--repo', '--json']),
   verify: new Set(['--base', '--head', '--repo', '--out', '--not-impacted', '--json']),
+  publish: new Set(['--repo', '--out', '--remote', '--branch', '--json']),
 };
 
-const VALUE_FLAGS: readonly ValueFlag[] = ['--base', '--head', '--repo', '--out', '--not-impacted'];
+const VALUE_FLAGS: readonly ValueFlag[] = [
+  '--base',
+  '--head',
+  '--repo',
+  '--out',
+  '--not-impacted',
+  '--remote',
+  '--branch',
+];
 
 interface ParsedArgs {
-  command: 'version' | 'pointers' | 'matrix' | 'verify' | 'help';
+  command: 'version' | 'pointers' | 'matrix' | 'verify' | 'publish' | 'help';
   base?: string;
   head?: string;
   repo?: string;
   out?: string;
   notImpacted?: string;
+  remote?: string;
+  branch?: string;
   json: boolean;
 }
 
@@ -48,7 +61,7 @@ class UsageError extends GateError {
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
-  if (argv.length === 0) throw new UsageError('missing command (pointers | matrix | verify)');
+  if (argv.length === 0) throw new UsageError('missing command (pointers | matrix | verify | publish)');
   const first = argv[0];
   if (first === '--version' || first === 'version') {
     if (argv.length > 1) throw new UsageError('--version takes no arguments');
@@ -57,10 +70,10 @@ function parseArgs(argv: string[]): ParsedArgs {
   if (first === '--help' || first === '-h' || first === 'help') {
     return { command: 'help', json: false };
   }
-  if (first !== 'pointers' && first !== 'matrix' && first !== 'verify') {
+  if (first !== 'pointers' && first !== 'matrix' && first !== 'verify' && first !== 'publish') {
     throw new UsageError(`unknown command: ${first}`);
   }
-  const command = first as 'pointers' | 'matrix' | 'verify';
+  const command = first as 'pointers' | 'matrix' | 'verify' | 'publish';
   const allowed = COMMAND_FLAGS[command];
   const out: ParsedArgs = { command, json: false };
   const seen = new Set<string>();
@@ -101,12 +114,16 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (name === '--repo') out.repo = value;
     else if (name === '--out') out.out = value;
     else if (name === '--not-impacted') out.notImpacted = value;
+    else if (name === '--remote') out.remote = value;
+    else if (name === '--branch') out.branch = value;
   }
-  if (!out.base) throw new UsageError('--base <ref> is required');
+  if (command !== 'publish' && !out.base) throw new UsageError('--base <ref> is required');
   if ((command === 'matrix' || command === 'verify') && !out.head) {
     throw new UsageError('--head <ref> is required');
   }
-  if (command === 'verify' && !out.out) throw new UsageError('--out <dir> is required');
+  if ((command === 'verify' || command === 'publish') && !out.out) {
+    throw new UsageError('--out <dir> is required');
+  }
   return out;
 }
 
@@ -143,7 +160,9 @@ function main(argv: string[]): number {
           ? matrixErrorReport(e.code, e.message, '', '')
           : first === 'verify'
             ? verifyErrorReport(e.code, e.message, '', '')
-            : pointersErrorReport(e.code, e.message, '');
+            : first === 'publish'
+              ? publishErrorReport(e.code, e.message, 'origin', 'verification-records')
+              : pointersErrorReport(e.code, e.message, '');
       printJson(report);
     }
     return 2;
@@ -159,6 +178,24 @@ function main(argv: string[]): number {
   }
 
   const repo = args.repo ?? process.cwd();
+
+  if (args.command === 'publish') {
+    const remote = args.remote ?? 'origin';
+    const branch = args.branch ?? 'verification-records';
+    try {
+      const report = publish({ repo, outDir: args.out!, remote, branch });
+      if (args.json) printJson(report);
+      else process.stdout.write(formatPublishHuman(report));
+      return 0;
+    } catch (err) {
+      const e = err instanceof GateError ? err : new GateError('internal_error', String(err), 2);
+      const report = publishErrorReport(e.code, e.message, remote, branch);
+      if (args.json) printJson(report);
+      else process.stderr.write(`error ${e.code}: ${e.message}\n`);
+      return 2;
+    }
+  }
+
   const baseRef = args.base!;
 
   if (args.command === 'pointers') {

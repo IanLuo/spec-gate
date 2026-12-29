@@ -2,7 +2,7 @@
 
 Deterministic verification gate CLI for locked specs (specs-artifact v1 / verification-protocol v1).
 
-This is M0 + M1 + M2: TypeScript scaffold, fixtures and tests, the read-only commands `pointers` and `matrix`, and `verify` with its run record and logs. There are no receipts or signing, no CI workflow, no `verification-records` branch push, and no automation.
+This is M0 + M1 + M2 + M3: TypeScript scaffold, fixtures and tests, the read-only commands `pointers` and `matrix`, `verify` with its run record and logs, `publish` for append-only evidence publishing, and the CI workflow template `templates/spec-gate.yml`. There are no receipts or signing, no branch-protection automation, and no Orca automation.
 
 Runtime: Bun 1.5.0 (tested with Bun 1.5.0; `@types/bun` 1.5.0; pinned in the Nix flake).
 
@@ -13,6 +13,7 @@ spec-gate --version
 spec-gate pointers --base <ref> [--repo <path>] [--json]
 spec-gate matrix --base <ref> --head <ref> [--repo <path>] [--json]
 spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]
+spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verification-records] [--json]
 ```
 
 - `--repo <path>` defaults to the current working directory.
@@ -21,15 +22,17 @@ spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-im
 - Every grading input is read from the base commit (`git show <base>:<path>` and history on `<base>`). The worktree and later commits are never read. `matrix --head` resolves and records the head commit in the report; it does not grade head content.
 - `verify` additionally builds the merged result of `--base` and `--head` in a detached worktree, runs the manifest's bound runnable commands there, and writes `<out>/run.json` plus per-check logs.
 - `--out <dir>` (verify, required) is created if missing. An existing `<out>/run.json` is never overwritten: `verify` refuses and exits 2.
+- `--out <dir>` (publish, required) is a completed run directory written by `verify` (`run.json` plus referenced logs).
+- `--remote <name>` (publish, default `origin`) and `--branch <name>` (publish, default `verification-records`) select the evidence remote and branch. There is no force, overwrite, or skip flag.
 - `--not-impacted <file>` (verify, optional) points to the reviewer-supplied JSON of `not_impacted` reasons.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Clean / ok. `pointers`: every active spec claim resolves and history is recorded. `matrix`: built with a valid manifest and every required `(claim_id, scope)` bound. `verify`: every enforced check is `pass` or valid `not_impacted`, no stale pointer, no matrix defects; record written. |
+| 0 | Clean / ok. `pointers`: every active spec claim resolves and history is recorded. `matrix`: built with a valid manifest and every required `(claim_id, scope)` bound. `verify`: every enforced check is `pass` or valid `not_impacted`, no stale pointer, no matrix defects; record written. `publish`: evidence commit created and pushed. |
 | 1 | Not clean. `pointers`: result `not_clean` (stale or unresolved pointer, unrecorded update/removal, unparsed claim/record, no active specs, no claims). `matrix`: result `not_clean` (any defect: pointer/history issue, manifest missing, unparsed item, missing/invalid/duplicate/mismatched entry, UI binding failure, invalid claim, no specs/claims). `verify`: not clean (enforced `fail` or `not_run`, missing binding, stale pointer, invalid `not_impacted` reason); record and logs are still written. The matrix is still emitted with `not_run` entries. |
-| 2 | Could not run: bad arguments, not a git repo, bad ref, manifest TOML parse error or structural error (`manifest_parse_error`, `manifest_invalid`), merge conflict or plumbing failure (`merge_conflict`, `merge_failed`), existing `run.json` (`run_exists`), unreadable or malformed `--not-impacted` file (`not_impacted_invalid`), or output write failure (`run_write_failed`). With `--json`, an error report with `result: "error"` is printed. |
+| 2 | Could not run: bad arguments, not a git repo, bad ref, manifest TOML parse error or structural error (`manifest_parse_error`, `manifest_invalid`), merge conflict or plumbing failure (`merge_conflict`, `merge_failed`), existing `run.json` (`run_exists`), unreadable or malformed `--not-impacted` file (`not_impacted_invalid`), or output write failure (`run_write_failed`). `publish`: missing or invalid run directory (`run_missing`, `run_invalid`), missing referenced log (`log_missing`), evidence already on the branch for `merged_commit` (`evidence_exists`), remote/fetch failure (`remote_failed`), rejected push (`push_rejected`), or plumbing failure (`publish_failed`). With `--json`, an error report with `result: "error"` is printed. |
 
 In `matrix`, bound checks carry `verdict: "not_run"` and `reason: "not_executed"` because `matrix` does not execute commands. A completely bound, defect-free matrix is `ok` and exits 0. `verify` applies the same binding, executes bound runnable checks, and applies rollup rules from `src/rollup.ts`.
 
@@ -290,6 +293,64 @@ With `--json`, `verify` prints this record on success; on exit 2 it prints an er
 
 Per-claim rollup precedence is `fail > not_run > not_impacted > pass`. `clean` requires every enforced check to be `pass` or valid `not_impacted`; observed results are reported but non-blocking, and stale pointers always block.
 
+## Publish and the evidence branch
+
+`spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verification-records] [--json]`
+
+1. Reads a completed run directory: `<out>/run.json` must exist, parse as JSON, have `schema: "verification-run/v1"`, `label: "provisional"`, a full-SHA `merged_commit`, and an array `claims`; every non-null `log` and `contract_log` referenced by a check must be a clean relative path that exists as a file in `<out>`. Missing or invalid input exits 2 and changes nothing.
+2. Branch layout on the target branch (`--branch`, default `verification-records`):
+
+```
+verification/runs/<merged_commit>/run.json
+verification/runs/<merged_commit>/<log path from run.json>
+verification/runs/<merged_commit>/<contract log path from run.json>
+```
+
+`<merged_commit>` is the full SHA from `run.json`; logs keep their paths relative to `<out>`.
+
+3. Append-only. `publish` lists the remote branch with `git ls-remote` and fetches it when it exists (without writing `FETCH_HEAD`). If anything already exists at `verification/runs/<merged_commit>` on the fetched tip, it refuses with `evidence_exists` (exit 2) and changes nothing. Existing files and history are never rewritten or deleted, and no force/overwrite/skip flag exists.
+4. Commit is built with git plumbing in a temporary index outside the repo: `read-tree` the fetched tip (or `--empty` for a new orphan root), `hash-object -w` + `update-index` each evidence file, `write-tree`, `commit-tree`. The parent is the fetched branch tip, or there is no parent when the branch does not exist yet, so the first publish creates an orphan root commit and later publishes add child commits. The target repo's working tree, index, and checked-out branch are not touched.
+5. Pushes `refs/heads/<branch>` to `--remote` (default `origin`) without `--force`. A rejected push (for example non-fast-forward because the remote advanced concurrently) exits 2 with `push_rejected`; nothing is retried with force.
+6. Human output prints `commit <full sha>`, `merged_commit <sha>`, and one `path <repo path>` line per written file. `--json` prints a `spec-gate/publish/v1` summary:
+
+```json
+{
+  "schema": "spec-gate/publish/v1",
+  "result": "ok | error",
+  "remote": "origin",
+  "branch": "verification-records",
+  "merged_commit": "<full sha> | null",
+  "commit": "<full sha> | null",
+  "parent": "<full sha> | null",
+  "root": true,
+  "paths": ["verification/runs/<merged_commit>/run.json", "..."],
+  "errors": []
+}
+```
+
+On error, `result` is `"error"`, `merged_commit`/`commit`/`parent`/`root` are `null`, `paths` is `[]`, and `errors` carries `{ "code", "message" }`.
+
+### Adopting the CI workflow
+
+`templates/spec-gate.yml` is a GitHub Actions template (not executed on GitHub from this repo):
+
+- Copy it to `.github/workflows/spec-gate.yml` in a repo that has locked specs, pointed docs, and `verifier.toml` at the root.
+- Pin `SPEC_GATE_REV` to a reviewed `spec-gate` commit SHA. It is a grading input: never run a branch or an unreviewed revision.
+- The template triggers on `pull_request` (`opened`, `synchronize`, `reopened`) and on `push` to the default branch (`main`; change `branches:` if yours differs). It sets `fetch-depth: 0` and `permissions: contents: write` (needed to push `verification-records`).
+- PR job: runs `spec-gate verify --base origin/<base_ref> --head <pr head sha> --out <dir>`, captures the exit code, runs `spec-gate publish` whenever `run.json` exists (including when verify exits 1, so non-clean evidence is still recorded), then exits with verify's code if verify failed, otherwise with publish's code if publish failed, otherwise 0. A publish failure fails the job when verify succeeded; a verify failure keeps verify's exit code.
+- Base-push job: runs `spec-gate pointers --base <sha>`; a non-zero exit fails the job and is the drift signal.
+- Private repo access: `IanLuo/spec-gate` is private, so `nix run github:IanLuo/spec-gate/<rev>` needs a token. Either give Nix an `access-tokens = github.com=<token>` entry (for example through `NIX_CONFIG`) with read access to `IanLuo/spec-gate`, or add a checkout step for the pinned revision and run it from disk instead:
+  ```yaml
+  - uses: actions/checkout@v4
+    with:
+      repository: IanLuo/spec-gate
+      ref: <pinned rev>
+      path: spec-gate-tool
+      token: ${{ secrets.SPEC_GATE_READ_TOKEN }}
+  # then: nix run ./spec-gate-tool -- verify ...
+  ```
+- The evidence branch is created on the first publish as an orphan root commit and updated by appending child commits; it is never merged with code branches. Phase 1–3 results are provisional and informational only, not a required merge gate.
+
 ## Reason codes
 
 - Pointers: `pointed_section_changed`, `pointed_section_not_found`, `pointed_document_not_found`, `pointed_document_ambiguous`.
@@ -297,6 +358,7 @@ Per-claim rollup precedence is `fail > not_run > not_impacted > pass`. `clean` r
 - Parse/status: `claim_parse_error`, `pointer_parse_error`, `claim_status_open`, `record_parse_error`.
 - Global: `no_active_specs`, `no_claims_found`, `manifest_missing`, `manifest_parse_error`, `manifest_invalid`, `manifest_entry_missing`, `manifest_entry_invalid`, `manifest_entry_duplicate`, `oracle_mismatch`, `double_contract_missing`, `ui_visual_design_missing`, `ui_rendering_environment_missing`, `ui_rendering_environment_mismatch`, `stale_pointer`, `not_executed`.
 - Verify execution: `command_failed`, `contract_failed`, `not_impacted_reason_invalid`.
+- Publish: `run_missing`, `run_invalid`, `log_missing`, `evidence_exists`, `remote_failed`, `push_rejected`, `publish_failed`.
 - CLI/runtime: `usage_error`, `not_a_git_repo`, `bad_ref`, `merge_conflict`, `merge_failed`, `run_exists`, `run_write_failed`, `not_impacted_invalid`, `internal_error`.
 
 ## Development

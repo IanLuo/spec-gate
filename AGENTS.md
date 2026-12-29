@@ -20,6 +20,8 @@ Run `bun test` and `bun run typecheck` before saying done, and report the exact 
 - `src/claims.ts`, `src/records.ts` — claim blocks and recheck records.
 - `src/markdown.ts`, `src/lockmarkers.ts` — CommonMark sections/hashes and lock/superseded resolution.
 - `src/verify.ts` — merged worktree, tier-ordered runner, logs, run record (`verification-run/v1`).
+- `src/publish.ts` — append-only evidence publishing to `verification-records` (plumbing, temp index, no force).
+- `templates/spec-gate.yml` — GitHub Actions workflow template (PR verify+publish, base pointer drift).
 - `src/notimpacted.ts` — `--not-impacted` file parsing and lookup.
 - `src/rollup.ts` — verdict rollup/cleanliness rules (applied by `verify`).
 - `src/version.ts` — tool version string.
@@ -27,7 +29,7 @@ Run `bun test` and `bun run typecheck` before saying done, and report the exact 
 
 ## Boundaries
 
-- M0 + M1 + M2 only. `verify` and its run record are implemented; do not add receipts or signing, CI workflows, a `verification-records` branch push, or automations.
+- M0 + M1 + M2 + M3 only. `verify`, its run record, `publish` (append-only `verification-records` branch), and the CI workflow template are implemented; do not add receipts or signing, branch-protection automation, CI runs outside the template, or Orca automations.
 - All grading inputs come from the base commit via `git show` / history, never the worktree or head tree. `matrix` records `--head` only; `verify` executes manifest commands in the merged result of base + head, built with git plumbing in a temp detached worktree.
 - Fail closed: reason code plus `file:line` in the report; no skip, assume, or override flags. `run.json` is append-only (refuse to overwrite).
 - Exit codes: 0 clean/ok, 1 not clean/built with defects, 2 could not run (bad args/repo/ref, manifest parse/structural error, merge conflict, existing `run.json`, invalid `--not-impacted` file, write failure).
