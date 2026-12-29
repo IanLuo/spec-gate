@@ -1,0 +1,76 @@
+# spec-gate CI workflow template (M3).
+#
+# Copy this file to .github/workflows/spec-gate.yml in a repo that has locked
+# specs, pointed docs, and verifier.toml at the repo root.
+#
+# PIN: replace PINNED_SPEC_GATE_REV below with the reviewed spec-gate commit
+# SHA (40 hex) and keep it pinned; never track a branch. spec-gate is a
+# grading input, so the workflow must run the pinned revision, not the PR.
+#
+# IanLuo/spec-gate is a private repo. `nix run github:IanLuo/spec-gate/<rev>`
+# needs read access: either give Nix a GitHub token (nix.conf `access-tokens`)
+# or add a checkout step for the pinned revision and run it from the checkout.
+# See README.md "Adopting the CI workflow" for both options. This template is
+# a placeholder: it has not been run on GitHub.
+name: spec-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main] # replace with this repo's default branch if different
+
+permissions:
+  contents: write # needed to push the verification-records branch
+
+env:
+  # PIN: reviewed spec-gate commit SHA, e.g. nix run github:IanLuo/spec-gate/<rev> -- ...
+  SPEC_GATE_REPO: "github:IanLuo/spec-gate"
+  SPEC_GATE_REV: "PINNED_SPEC_GATE_REV"
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # pointer history walk needs full history
+      - uses: cachix/install-nix-action@v27
+      - name: Fetch base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+      - name: Verify PR and publish evidence
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          out="${RUNNER_TEMP}/spec-gate-run"
+          nix run "${SPEC_GATE_REPO}/${SPEC_GATE_REV}" -- verify \
+            --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --out "${out}"
+          verify_code=$?
+          # Publish whenever a record exists, including when verify exited 1
+          # (not clean): non-clean evidence is still recorded on the branch.
+          if [ -f "${out}/run.json" ]; then
+            nix run "${SPEC_GATE_REPO}/${SPEC_GATE_REV}" -- publish --out "${out}"
+            publish_code=$?
+            if [ "${publish_code}" -ne 0 ]; then
+              echo "spec-gate publish failed with exit ${publish_code}" >&2
+            fi
+          fi
+          exit "${verify_code}"
+
+  drift:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # pointer history walk needs full history
+      - uses: cachix/install-nix-action@v27
+      - name: Check pointer drift on base
+        run: |
+          # Non-zero exit is the drift signal for the base branch.
+          nix run "${SPEC_GATE_REPO}/${SPEC_GATE_REV}" -- pointers --base "${{ github.sha }}"
