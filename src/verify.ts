@@ -135,6 +135,7 @@ export interface VerifyOptions {
   headRef: string;
   outDir: string;
   notImpactedPath?: string;
+  jobs?: number;
 }
 
 const TIER_ORDER: Record<string, number> = { cheap: 0, invariant: 1, e2e: 2 };
@@ -171,20 +172,26 @@ interface ExecResult {
   stderr: Uint8Array;
 }
 
-function execCommand(argv: string[], cwd: string): ExecResult {
+async function execCommand(argv: string[], cwd: string): Promise<ExecResult> {
   const start = performance.now();
   try {
-    const proc = Bun.spawnSync({
+    const proc = Bun.spawn({
       cmd: argv,
       cwd,
       stdout: 'pipe',
       stderr: 'pipe',
       env: process.env,
     });
-    const stdout = proc.stdout ?? new Uint8Array();
-    const stderr = proc.stderr ?? new Uint8Array();
+    const [stdoutBuf, stderrBuf, code] = await Promise.all([
+      new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer(),
+      new Response(proc.stderr as ReadableStream<Uint8Array>).arrayBuffer(),
+      proc.exited,
+    ]);
+    const stdout = new Uint8Array(stdoutBuf);
+    const stderr = new Uint8Array(stderrBuf);
     let exitCode: number;
     if (typeof proc.exitCode === 'number') exitCode = proc.exitCode;
+    else if (typeof code === 'number') exitCode = code;
     else exitCode = proc.signalCode ? 128 : 1;
     return {
       exitCode,
@@ -322,7 +329,11 @@ function pinnedEnvironmentFor(
   return out;
 }
 
-export function verify(opts: VerifyOptions): { record: RunRecord; exitCode: 0 | 1 } {
+export async function verify(opts: VerifyOptions): Promise<{ record: RunRecord; exitCode: 0 | 1 }> {
+  const jobs = opts.jobs ?? 1;
+  if (!Number.isInteger(jobs) || jobs < 1) {
+    throw new GateError('usage_error', `invalid --jobs value: ${opts.jobs} (expected integer >= 1)`, 2);
+  }
   const outDir = resolvePath(opts.outDir);
   const git = new Git(opts.repo);
   git.verifyRepo();
@@ -473,10 +484,10 @@ export function verify(opts: VerifyOptions): { record: RunRecord; exitCode: 0 | 
       return a.order - b.order;
     });
 
-    for (const item of sorted) {
+    const runCheck = async (item: PlanItem): Promise<void> => {
       const check = item.check;
       const mainArgv = executionArgv(check.environment, merged.worktreePath, check.command!).argv;
-      const main = execCommand(mainArgv, merged.worktreePath);
+      const main = await execCommand(mainArgv, merged.worktreePath);
       const mainLog = `${check.claim_id}.${check.scope}.log`;
       writeLog(outDir, mainLog, main);
       check.cwd = merged.worktreePath;
@@ -491,7 +502,7 @@ export function verify(opts: VerifyOptions): { record: RunRecord; exitCode: 0 | 
           merged.worktreePath,
           check.contract_command,
         ).argv;
-        const contract = execCommand(contractArgv, merged.worktreePath);
+        const contract = await execCommand(contractArgv, merged.worktreePath);
         const contractLog = `${check.claim_id}.${check.scope}.contract.log`;
         writeLog(outDir, contractLog, contract);
         check.contract_exit_code = contract.exitCode;
@@ -515,7 +526,24 @@ export function verify(opts: VerifyOptions): { record: RunRecord; exitCode: 0 | 
         check.reason = null;
         check.detail = null;
       }
-    }
+    };
+
+    let nextIndex = 0;
+    let firstError: unknown = null;
+    const worker = async (): Promise<void> => {
+      while (firstError === null) {
+        const index = nextIndex++;
+        if (index >= sorted.length) return;
+        try {
+          await runCheck(sorted[index]);
+        } catch (err) {
+          if (firstError === null) firstError = err;
+        }
+      }
+    };
+    const workerCount = Math.min(jobs, sorted.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (firstError !== null) throw firstError;
 
     const allScored: ScoredCheck[] = [];
     for (const claim of claims) {

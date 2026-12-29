@@ -12,7 +12,7 @@ Runtime: Bun 1.5.0 (tested with Bun 1.5.0; `@types/bun` 1.5.0; pinned in the Nix
 spec-gate --version
 spec-gate pointers --base <ref> [--repo <path>] [--json]
 spec-gate matrix --base <ref> --head <ref> [--repo <path>] [--json]
-spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]
+spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--jobs <n>] [--json]
 spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verification-records] [--json]
 ```
 
@@ -25,6 +25,7 @@ spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verifi
 - `--out <dir>` (publish, required) is a completed run directory written by `verify` (`run.json` plus referenced logs).
 - `--remote <name>` (publish, default `origin`) and `--branch <name>` (publish, default `verification-records`) select the evidence remote and branch. There is no force, overwrite, or skip flag.
 - `--not-impacted <file>` (verify, optional) points to the reviewer-supplied JSON of `not_impacted` reasons.
+- `--jobs <n>` (verify, optional, default `1`) runs up to `n` planned checks concurrently. Within one check, `command` then `contract_command` stay sequential. Record order, log file names, verdicts, rollup, and exit codes are the same as with `--jobs 1`. Invalid values (non-integer, `0`, negative) exit 2 as a bad argument.
 
 ### Exit codes
 
@@ -213,11 +214,11 @@ rendering_environment = "chromium-linux"
 
 ## Verify and the run record
 
-`spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]`
+`spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--jobs <n>] [--json]`
 
 1. Grading inputs (specs, pointed docs, records, `verifier.toml`, `flake.lock`, visual design) come only from the base commit, using the same `pointers`/`matrix` code as M1.
 2. The merged subject is built with plumbing: `git merge-tree --write-tree <base_tip> <head_tip>`, `git commit-tree <tree> -p <base_tip> -p <head_tip> -m ...`, then `git worktree add --detach <tmp> <merged>`. The detached worktree is removed on exit. A merge conflict or plumbing failure exits 2.
-3. Checks run in tier order: `cheap` -> `invariant` -> `e2e`, continuing later tiers after a failure. Only bound checks with runnable oracles are executed; stale pointers, missing bindings, oracle mismatches, missing double contracts, and UI binding failures stay `not_run` with their M1 reason and are never executed. A failing check never stops later checks.
+3. Checks run in tier order: `cheap` -> `invariant` -> `e2e`, continuing later tiers after a failure. Only bound checks with runnable oracles are executed; stale pointers, missing bindings, oracle mismatches, missing double contracts, and UI binding failures stay `not_run` with their M1 reason and are never executed. A failing check never stops later checks. With `--jobs <n>`, up to `n` planned checks run concurrently; `run.json` order, verdicts, logs, and exit codes do not depend on finish order, and a check's `contract_command` still runs after its own `command`.
 4. Each command runs verbatim inside the merged worktree in the manifest's `environment`: `nix` (or `nix:*`, `nix-*`, `nix ...`) uses `nix develop <worktree> --command bash -lc <command>`; every other value uses a plain shell `bash -lc <command>`.
 5. Exit 0 = `pass`; non-zero = `fail` with the exit code (`command_failed`). `gate = "observe"` failures are reported but do not block a clean result. When `contract_command` is present on a bound check it runs as part of that check (`<claim_id>.<scope>.contract.log`); a failing contract makes the check `fail` (`contract_failed`).
 6. UI `screenshot` checks bind only to the locked visual design's rendering environment (M1 matrix binding). A missing visual-design name or a mismatched rendering environment is `not_run`.

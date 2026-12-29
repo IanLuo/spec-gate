@@ -734,6 +734,224 @@ describe('verify: run record fields and CLI', () => {
   });
 });
 
+describe('verify: --jobs', () => {
+  test(
+    'runs checks concurrently and matches sequential verdicts, order and exit code',
+    () => {
+    const spec = [1, 2, 3, 4]
+      .map((n) => claimBlock(`SPEC-${n}`, { pointsTo: 'none' }))
+      .join('\n\n');
+    const manifest = toml(
+      [1, 2, 3, 4].map((n) =>
+        check({ claim_id: `SPEC-${n}`, command: `sleep 1; echo ok-${n}` }),
+      ),
+    );
+    const repo = makeRepo();
+    const base = commit(repo, 'base', {
+      'docs/system-design.md': SYS_DESIGN,
+      'docs/visual-design.md': VISUAL_DOC,
+      'docs/spec.md': specDoc(spec),
+      'verifier.toml': manifest,
+    });
+    git(repo, ['checkout', '-q', '-b', 'feature']);
+    const head = commit(repo, 'head', { 'README.md': '# head\n' });
+    const outSeq = freshOut();
+    const outPar = freshOut();
+
+    const seqStart = performance.now();
+    const seq = verifyCli(repo, base, head, outSeq, ['--json', '--jobs', '1']);
+    const seqMs = performance.now() - seqStart;
+    const parStart = performance.now();
+    const par = verifyCli(repo, base, head, outPar, ['--json', '--jobs', '4']);
+    const parMs = performance.now() - parStart;
+
+    expect(seq.exitCode).toBe(0);
+    expect(par.exitCode).toBe(0);
+    expect(par.json.clean).toBe(true);
+    expect(parMs).toBeLessThan(seqMs * 0.75);
+    expect(seqMs).toBeGreaterThan(3000);
+
+    const simplify = (r: any) => ({
+      result: r.result,
+      clean: r.clean,
+      summary: r.summary,
+      rollups: r.rollups,
+      claims: r.claims.map((c: any) => ({
+        claim_id: c.claim_id,
+        verdict: c.verdict,
+        checks: c.checks.map((ch: any) => ({
+          claim_id: ch.claim_id,
+          scope: ch.scope,
+          verdict: ch.verdict,
+          reason: ch.reason,
+          detail: ch.detail,
+          exit_code: ch.exit_code,
+          log: ch.log,
+        })),
+      })),
+    });
+    expect(simplify(par.json)).toEqual(simplify(seq.json));
+    expect(par.json.claims.map((c: any) => c.claim_id)).toEqual([
+      'SPEC-1',
+      'SPEC-2',
+      'SPEC-3',
+      'SPEC-4',
+    ]);
+    for (const n of [1, 2, 3, 4]) {
+      expect(readFileSync(join(outPar, `SPEC-${n}.unit.log`), 'utf8')).toContain(`ok-${n}`);
+    }
+    const record = readRecord(outPar);
+    expect(record.schema).toBe('verification-run/v1');
+    expect(record.summary).toEqual({ claims: 4, checks: 4, pass: 4, fail: 0, not_run: 0, not_impacted: 0 });
+    },
+    30000,
+  );
+
+  test('a failing check in a parallel run rolls up the same and exits 1', () => {
+    const spec = [1, 2, 3]
+      .map((n) => claimBlock(`SPEC-${n}`, { pointsTo: 'none' }))
+      .join('\n\n');
+    const manifest = toml([
+      check({ claim_id: 'SPEC-1', command: 'sleep 0.3; true' }),
+      check({ claim_id: 'SPEC-2', command: 'sleep 0.1; exit 4' }),
+      check({ claim_id: 'SPEC-3', command: 'sleep 0.2; true' }),
+    ]);
+    const repo = makeRepo();
+    const base = commit(repo, 'base', {
+      'docs/system-design.md': SYS_DESIGN,
+      'docs/visual-design.md': VISUAL_DOC,
+      'docs/spec.md': specDoc(spec),
+      'verifier.toml': manifest,
+    });
+    git(repo, ['checkout', '-q', '-b', 'feature']);
+    const head = commit(repo, 'head', { 'README.md': '# head\n' });
+
+    const outPar = freshOut();
+    const par = verifyCli(repo, base, head, outPar, ['--json', '--jobs', '3']);
+    const outSeq = freshOut();
+    const seq = verifyCli(repo, base, head, outSeq, ['--json', '--jobs', '1']);
+
+    expect(par.exitCode).toBe(1);
+    expect(seq.exitCode).toBe(1);
+    expect(par.json.clean).toBe(false);
+    expect(par.json.result).toBe('not_clean');
+    expect(par.json.rollups.claims).toEqual({ 'SPEC-1': 'pass', 'SPEC-2': 'fail', 'SPEC-3': 'pass' });
+    expect(par.json.rollups.claims).toEqual(seq.json.rollups.claims);
+    expect(par.json.summary).toEqual(seq.json.summary);
+    expect(par.json.summary).toMatchObject({ pass: 2, fail: 1 });
+    const failed = par.json.claims.find((c: any) => c.claim_id === 'SPEC-2').checks[0];
+    expect(failed).toMatchObject({
+      verdict: 'fail',
+      reason: 'command_failed',
+      detail: 'exit_code=4',
+      exit_code: 4,
+      log: 'SPEC-2.unit.log',
+    });
+  });
+
+  test('contract_command stays sequential after its main command under --jobs', () => {
+    const orderFile = tempFile('order.log', '');
+    const spec = [
+      claimBlock('SPEC-1', {
+        verify: 'integration | oracle: differential | double allowed: yes',
+        pointsTo: 'none',
+      }),
+      claimBlock('SPEC-2', { pointsTo: 'none' }),
+      claimBlock('SPEC-3', { pointsTo: 'none' }),
+    ].join('\n\n');
+    const manifest = toml([
+      check({
+        claim_id: 'SPEC-1',
+        scope: 'integration',
+        oracle: 'differential',
+        tier: 'invariant',
+        command: `sleep 0.4; echo main >> "${orderFile}"; true`,
+        contract_command: `sleep 0.1; echo contract >> "${orderFile}"; true`,
+      }),
+      check({
+        claim_id: 'SPEC-2',
+        scope: 'unit',
+        command: `sleep 0.4; echo spec-2 >> "${orderFile}"; true`,
+      }),
+      check({
+        claim_id: 'SPEC-3',
+        scope: 'unit',
+        command: `sleep 0.4; echo spec-3 >> "${orderFile}"; true`,
+      }),
+    ]);
+    const { repo, base, head, out } = setup({ spec, manifest });
+    const res = verifyCli(repo, base, head, out, ['--json', '--jobs', '3']);
+    expect(res.exitCode).toBe(0);
+    expect(res.json.claims[0].checks[0]).toMatchObject({
+      verdict: 'pass',
+      exit_code: 0,
+      contract_exit_code: 0,
+      log: 'SPEC-1.integration.log',
+      contract_log: 'SPEC-1.integration.contract.log',
+    });
+    const lines = readFileSync(orderFile, 'utf8').trim().split('\n');
+    const mainIdx = lines.indexOf('main');
+    const contractIdx = lines.indexOf('contract');
+    expect(mainIdx).toBeGreaterThanOrEqual(0);
+    expect(contractIdx).toBeGreaterThan(mainIdx);
+  });
+
+  test('invalid --jobs values exit 2 with the error report shape and no record', () => {
+    const { repo, base, head } = setup({
+      spec: claimBlock('SPEC-1', { pointsTo: 'none' }),
+      manifest: toml([check()]),
+    });
+    for (const value of ['0', '-1', 'abc', '1.5', '2x']) {
+      const out = freshOut();
+      const res = verifyCli(repo, base, head, out, ['--json', '--jobs', value]);
+      expect(res.exitCode).toBe(2);
+      expect(res.json).toMatchObject({
+        schema: 'verification-run/v1',
+        result: 'error',
+        label: 'provisional',
+        errors: [{ code: 'usage_error' }],
+      });
+      expect(res.stderr).toContain('error usage_error:');
+      expect(existsSync(join(out, 'run.json'))).toBe(false);
+    }
+    const matrixRes = runCli(['matrix', '--base', base, '--head', head, '--repo', repo, '--jobs', '2']);
+    expect(matrixRes.exitCode).toBe(2);
+    expect(matrixRes.stderr).toContain('error usage_error:');
+  });
+
+  test('human stdout keeps summary last and run.json matches the record schema', () => {
+    const spec = [
+      claimBlock('SPEC-1', { pointsTo: 'none' }),
+      claimBlock('SPEC-2', { pointsTo: 'none' }),
+    ].join('\n\n');
+    const manifest = toml([
+      check({ claim_id: 'SPEC-1', command: 'sleep 0.2; echo one' }),
+      check({ claim_id: 'SPEC-2', command: 'sleep 0.2; echo two' }),
+    ]);
+    const { repo, base, head, out } = setup({ spec, manifest });
+    const res = verifyCli(repo, base, head, out, ['--jobs', '2']);
+    expect(res.exitCode).toBe(0);
+    const lines = res.stdout.trimEnd().split('\n');
+    expect(lines[lines.length - 1]).toBe(
+      'clean: 2 claim(s), 2 check(s), 2 pass, 0 fail, 0 not_run, 0 not_impacted; clean=true',
+    );
+    expect(lines.filter((l) => l.startsWith('pass SPEC-'))).toHaveLength(2);
+    const record = readRecord(out);
+    expect(record).toMatchObject({
+      schema: 'verification-run/v1',
+      label: 'provisional',
+      tool: { name: 'spec-gate', version: '0.1.0' },
+      result: 'clean',
+      clean: true,
+      summary: { claims: 2, checks: 2, pass: 2, fail: 0, not_run: 0, not_impacted: 0 },
+    });
+    expect(Object.keys(record.rollups.claims)).toEqual(['SPEC-1', 'SPEC-2']);
+    expect(record.claims.map((c: any) => c.claim_id)).toEqual(['SPEC-1', 'SPEC-2']);
+    expect(record.claims[0].checks[0].verdict).toBe('pass');
+    expect(record.claims[1].checks[0].verdict).toBe('pass');
+  });
+});
+
 describe('verify: execution backends', () => {
   test('nix environment uses nix develop; other environments use a plain shell', () => {
     expect(isNixEnvironment('nix')).toBe(true);
