@@ -1,0 +1,33 @@
+# AGENTS.md
+
+## Commands
+
+- Runtime: Bun 1.5.0 (`/tmp/bun-1.5/bun-darwin-aarch64/bun` in the dispatch environment; do not switch runtime).
+- Install: `bun install --frozen-lockfile` (lockfile committed).
+- Test: `bun test` (temp git-repo fixtures under `tests/`; no network, no writes outside temp dirs).
+- Typecheck: `bun run typecheck` (`tsc --noEmit`).
+- Build: `bun run build` (`bun build --compile --outfile spec-gate src/cli.ts`).
+- Nix: `nix develop` (Bun 1.5.0 shell), `nix build` (package `spec-gate`).
+
+Run `bun test` and `bun run typecheck` before saying done, and report the exact command and counts.
+
+## Structure
+
+- `src/cli.ts` — argument parsing, JSON/human output, exit codes 0/1/2.
+- `src/pointers.ts` — base checks, pointer resolution, history walk and record matching.
+- `src/matrix.ts` — manifest binding, UI binding, per-claim check reports.
+- `src/manifest.ts` — `verifier.toml` parsing and validation.
+- `src/claims.ts`, `src/records.ts` — claim blocks and recheck records.
+- `src/markdown.ts`, `src/lockmarkers.ts` — CommonMark sections/hashes and lock/superseded resolution.
+- `src/rollup.ts` — verdict rollup/cleanliness rules (unit-tested; not applied to execution in M1).
+- `tests/` — Bun tests and `helpers.ts` temp git fixture builder.
+
+## Boundaries
+
+- M0 + M1 only. Do not add `verify`, a command runner, receipts, CI workflows, or automations.
+- All grading inputs come from the base commit via `git show` / history, never the worktree or head tree. `--head` is recorded only.
+- Fail closed: reason code plus `file:line` in the report; no skip, assume, or override flags.
+- Exit codes: 0 clean/ok, 1 not clean/built with defects, 2 could not run (bad args/repo/ref, manifest parse/structural error).
+- Report schemas are versioned (`spec-gate/pointers/v1`, `spec-gate/matrix/v1`); changing their shape requires a new version.
+- Tests must use temp git repos (`makeRepo` in `tests/helpers.ts`), never the working tree or a real project checkout.
+- Do not commit secrets. Stage files by name. Do not add agent co-author trailers.
