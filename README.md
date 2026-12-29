@@ -2,7 +2,7 @@
 
 Deterministic verification gate CLI for locked specs (specs-artifact v1 / verification-protocol v1).
 
-This is M0 + M1 only: TypeScript scaffold, fixtures and tests, and two read-only commands, `pointers` and `matrix`. Commands are not executed. There is no `verify`, runner, receipt, CI workflow, or automation.
+This is M0 + M1 + M2: TypeScript scaffold, fixtures and tests, the read-only commands `pointers` and `matrix`, and `verify` with its run record and logs. There are no receipts or signing, no CI workflow, no `verification-records` branch push, and no automation.
 
 Runtime: Bun 1.5.0 (tested with Bun 1.5.0; `@types/bun` 1.5.0; pinned in the Nix flake).
 
@@ -12,22 +12,26 @@ Runtime: Bun 1.5.0 (tested with Bun 1.5.0; `@types/bun` 1.5.0; pinned in the Nix
 spec-gate --version
 spec-gate pointers --base <ref> [--repo <path>] [--json]
 spec-gate matrix --base <ref> --head <ref> [--repo <path>] [--json]
+spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]
 ```
 
 - `--repo <path>` defaults to the current working directory.
 - `--json` prints the versioned report schema. Without it, a human summary is printed on stdout (errors on stderr).
 - No skip, assume, or override flags exist. Unknown flags exit 2.
 - Every grading input is read from the base commit (`git show <base>:<path>` and history on `<base>`). The worktree and later commits are never read. `matrix --head` resolves and records the head commit in the report; it does not grade head content.
+- `verify` additionally builds the merged result of `--base` and `--head` in a detached worktree, runs the manifest's bound runnable commands there, and writes `<out>/run.json` plus per-check logs.
+- `--out <dir>` (verify, required) is created if missing. An existing `<out>/run.json` is never overwritten: `verify` refuses and exits 2.
+- `--not-impacted <file>` (verify, optional) points to the reviewer-supplied JSON of `not_impacted` reasons.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Clean / ok. `pointers`: every active spec claim resolves and history is recorded. `matrix`: built with a valid manifest and every required `(claim_id, scope)` bound. |
-| 1 | Not clean. `pointers`: result `not_clean` (stale or unresolved pointer, unrecorded update/removal, unparsed claim/record, no active specs, no claims). `matrix`: result `not_clean` (any defect: pointer/history issue, manifest missing, unparsed item, missing/invalid/duplicate/mismatched entry, UI binding failure, invalid claim, no specs/claims). The matrix is still emitted with `not_run` entries. |
-| 2 | Could not run: bad arguments, not a git repo, bad ref, manifest TOML parse error or structural error (`manifest_parse_error`, `manifest_invalid`). With `--json`, an error report with `result: "error"` is printed. |
+| 0 | Clean / ok. `pointers`: every active spec claim resolves and history is recorded. `matrix`: built with a valid manifest and every required `(claim_id, scope)` bound. `verify`: every enforced check is `pass` or valid `not_impacted`, no stale pointer, no matrix defects; record written. |
+| 1 | Not clean. `pointers`: result `not_clean` (stale or unresolved pointer, unrecorded update/removal, unparsed claim/record, no active specs, no claims). `matrix`: result `not_clean` (any defect: pointer/history issue, manifest missing, unparsed item, missing/invalid/duplicate/mismatched entry, UI binding failure, invalid claim, no specs/claims). `verify`: not clean (enforced `fail` or `not_run`, missing binding, stale pointer, invalid `not_impacted` reason); record and logs are still written. The matrix is still emitted with `not_run` entries. |
+| 2 | Could not run: bad arguments, not a git repo, bad ref, manifest TOML parse error or structural error (`manifest_parse_error`, `manifest_invalid`), merge conflict or plumbing failure (`merge_conflict`, `merge_failed`), existing `run.json` (`run_exists`), unreadable or malformed `--not-impacted` file (`not_impacted_invalid`), or output write failure (`run_write_failed`). With `--json`, an error report with `result: "error"` is printed. |
 
-In `matrix`, bound checks carry `verdict: "not_run"` and `reason: "not_executed"` because commands are not executed in M1. A completely bound, defect-free matrix is `ok` and exits 0.
+In `matrix`, bound checks carry `verdict: "not_run"` and `reason: "not_executed"` because `matrix` does not execute commands. A completely bound, defect-free matrix is `ok` and exits 0. `verify` applies the same binding, executes bound runnable checks, and applies rollup rules from `src/rollup.ts`.
 
 ## JSON schemas
 
@@ -202,7 +206,89 @@ rendering_environment = "chromium-linux"
 - `UI` + `screenshot` requires `visual_design` to resolve to an active locked `type=visual-design` doc, and `rendering_environment` to equal the `environment: <value>` line inside that doc's `## Rendering environment` section.
 - Each required `(claim_id, scope)` must match exactly one valid entry. Duplicate, invalid, or missing entries are `not_run` with the matching reason.
 - Unknown top-level keys, a non-array `check`, or TOML parse errors exit 2 (`manifest_invalid`, `manifest_parse_error`). Invalid individual entries are reported with their `[[check]]` line number.
-- `tier` and `gate` are recorded on checks; rollup rules (`fail > not_run > not_impacted > pass`, observed failures non-blocking, stale always blocking) live in `src/rollup.ts` and are unit-tested, but `matrix` M1 does not execute commands or compute outcomes.
+- `tier` and `gate` are recorded on checks; `matrix` does not execute commands. `verify` executes bound runnable checks in tier order and applies the rollup rules (`fail > not_run > not_impacted > pass`, observed failures non-blocking, stale always blocking) from `src/rollup.ts`.
+
+## Verify and the run record
+
+`spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]`
+
+1. Grading inputs (specs, pointed docs, records, `verifier.toml`, `flake.lock`, visual design) come only from the base commit, using the same `pointers`/`matrix` code as M1.
+2. The merged subject is built with plumbing: `git merge-tree --write-tree <base_tip> <head_tip>`, `git commit-tree <tree> -p <base_tip> -p <head_tip> -m ...`, then `git worktree add --detach <tmp> <merged>`. The detached worktree is removed on exit. A merge conflict or plumbing failure exits 2.
+3. Checks run in tier order: `cheap` -> `invariant` -> `e2e`, continuing later tiers after a failure. Only bound checks with runnable oracles are executed; stale pointers, missing bindings, oracle mismatches, missing double contracts, and UI binding failures stay `not_run` with their M1 reason and are never executed. A failing check never stops later checks.
+4. Each command runs verbatim inside the merged worktree in the manifest's `environment`: `nix` (or `nix:*`, `nix-*`, `nix ...`) uses `nix develop <worktree> --command bash -lc <command>`; every other value uses a plain shell `bash -lc <command>`.
+5. Exit 0 = `pass`; non-zero = `fail` with the exit code (`command_failed`). `gate = "observe"` failures are reported but do not block a clean result. When `contract_command` is present on a bound check it runs as part of that check (`<claim_id>.<scope>.contract.log`); a failing contract makes the check `fail` (`contract_failed`).
+6. UI `screenshot` checks bind only to the locked visual design's rendering environment (M1 matrix binding). A missing visual-design name or a mismatched rendering environment is `not_run`.
+7. `verify` exits 0 when clean, 1 when not clean (record written), and 2 when it could not run (no record written).
+
+### `--not-impacted` file
+
+A JSON object mapping claim id to a non-empty reason, or to an object of scope -> non-empty reason:
+
+```json
+{
+  "SPEC-1": "unit behavior unchanged; only src/a.ts changed",
+  "SPEC-2": { "unit": "unit unaffected by src/a.ts", "E2E": "E2E path unaffected by docs/a.md" }
+}
+```
+
+- A reason is accepted only when it names a changed path (or its basename) from the merged diff (base tip -> merged commit) and ties to the check's scope (case-insensitive scope token, e.g. `unit`, `integration`, `E2E`, `UI`).
+- A bound check with an accepted reason is not executed and gets verdict `not_impacted`. A flat claim-level reason must tie to every scope it is applied to; use the per-scope object form when scopes differ.
+- An untied reason makes that check `not_run` with `not_impacted_reason_invalid` (the command is not run).
+- Stale or unbound checks never become `not_impacted`.
+- Unreadable, non-JSON, or structurally invalid files exit 2 (`not_impacted_invalid`). No `not_impacted` verdict is ever inferred without an entry.
+
+### Logs
+
+- `<out>/<claim_id>.<scope>.log`: verbatim stdout followed by stderr of the check command.
+- `<out>/<claim_id>.<scope>.contract.log`: same for `contract_command`.
+- `<out>/<claim_id>.<scope>.counterexample.*`: reserved for future script output.
+- Paths in `run.json` are relative to `<out>`. The record's `merged_commit` binds logs to the merged subject.
+
+### Run record `verification-run/v1` fields
+
+`<out>/run.json` is written on every run that reaches grading (clean or not). It always carries `"label": "provisional"`; it is not a signed receipt and has no signer.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `"verification-run/v1"` |
+| `label` | `"provisional"` (phase 1–3; never a signed receipt) |
+| `tool` | `{ "name": "spec-gate", "version": "<version>" }` |
+| `timestamp` | ISO 8601 UTC time the record was written |
+| `base_ref`, `head_ref` | refs as passed on the command line |
+| `base_tip`, `head_tip` | full commit SHAs resolved from the refs |
+| `merged_commit` | full SHA of the `commit-tree` merge commit (`-p base_tip -p head_tip`) |
+| `flake_lock_sha256` | SHA-256 of `flake.lock` at the base tip, or `null` if absent |
+| `clean` / `result` | overall clean boolean; `"clean"` or `"not_clean"` |
+| `stale` | list of claims whose pointer check failed or that failed to parse (`spec`, `claim_id`, `status`, `reasons`) |
+| `errors`, `unparsed`, `active_specs`, `manifest` | M1 matrix inputs and defects as reported by `matrix` |
+| `claims` | per claim: `spec`, `claim_id`, `title`, `status`, `line`, `verdict` (rollup), `reasons`, `pointer_verdict`, `pointer_reasons`, `stale`, and `checks` |
+| `rollups.claims` | `claim_id -> verdict` rollup |
+| `rollups.scopes` | `claim_id -> scope -> verdict` |
+| `rollups.clean` | same value as top-level `clean` |
+| `summary` | counts: `claims`, `checks`, `pass`, `fail`, `not_run`, `not_impacted` |
+
+Each `claims[].checks[]` entry has:
+
+| Field | Meaning |
+| --- | --- |
+| `spec`, `claim_id`, `scope`, `oracle`, `double_allowed` | claim/check identity from the base spec and manifest |
+| `gate`, `tier` | manifest gate mode (`enforce`/`observe`) and tier (`cheap`/`invariant`/`e2e`), or `null` when unbound |
+| `bound` | matrix binding result; unbound checks are never executed |
+| `verdict` | `pass` \| `fail` \| `not_run` \| `not_impacted` |
+| `reason`, `detail` | reason code and extra detail (`null` when `pass`) |
+| `not_impacted_reason` | accepted reviewer reason when `verdict` is `not_impacted` |
+| `environment` | manifest environment name |
+| `pinned_environment` | `{ flake_lock_sha256, browser, fonts, platform }`; UI screenshot checks carry the locked visual design's `browser`/`fonts`/`platform`, others `null` |
+| `command` | verbatim manifest command |
+| `cwd` | merged worktree path where the command ran (`null` if not executed) |
+| `exit_code`, `duration_ms` | command exit code and elapsed milliseconds (`null` if not executed) |
+| `log` | log path relative to `<out>` (`<claim_id>.<scope>.log`) |
+| `contract_command`, `contract_exit_code`, `contract_duration_ms`, `contract_log` | optional contract check command and its result/log (`null` when not run) |
+| `visual_design`, `rendering_environment`, `manifest_line` | M1 manifest binding fields |
+
+With `--json`, `verify` prints this record on success; on exit 2 it prints an error report with `schema`, `result: "error"`, `label`, `tool`, `timestamp`, `base_ref`, `head_ref`, and `errors`.
+
+Per-claim rollup precedence is `fail > not_run > not_impacted > pass`. `clean` requires every enforced check to be `pass` or valid `not_impacted`; observed results are reported but non-blocking, and stale pointers always block.
 
 ## Reason codes
 
@@ -210,7 +296,8 @@ rendering_environment = "chromium-linux"
 - History/records: `pointer_update_unrecorded`, `pointer_removal_unrecorded`, `record_meaning_changed`, `record_not_approved`, `record_unresolved`, `record_sha_mismatch`, `record_malformed`, `history_unavailable`.
 - Parse/status: `claim_parse_error`, `pointer_parse_error`, `claim_status_open`, `record_parse_error`.
 - Global: `no_active_specs`, `no_claims_found`, `manifest_missing`, `manifest_parse_error`, `manifest_invalid`, `manifest_entry_missing`, `manifest_entry_invalid`, `manifest_entry_duplicate`, `oracle_mismatch`, `double_contract_missing`, `ui_visual_design_missing`, `ui_rendering_environment_missing`, `ui_rendering_environment_mismatch`, `stale_pointer`, `not_executed`.
-- CLI/runtime: `usage_error`, `not_a_git_repo`, `bad_ref`, `internal_error`.
+- Verify execution: `command_failed`, `contract_failed`, `not_impacted_reason_invalid`.
+- CLI/runtime: `usage_error`, `not_a_git_repo`, `bad_ref`, `merge_conflict`, `merge_failed`, `run_exists`, `run_write_failed`, `not_impacted_invalid`, `internal_error`.
 
 ## Development
 

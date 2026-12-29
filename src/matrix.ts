@@ -68,10 +68,23 @@ function keyOf(claimId: string, scope: string): string {
   return `${claimId}\u0000${scope}`;
 }
 
-function extractDeclaredEnvironment(
+export interface RenderingEnvironment {
+  environment: string;
+  browser: string | null;
+  fonts: string | null;
+  platform: string | null;
+}
+
+function unquoteEnvValue(raw: string): string {
+  let v = raw.trim();
+  if (v.startsWith('`') && v.endsWith('`') && v.length >= 2) v = v.slice(1, -1).trim();
+  return v;
+}
+
+export function extractRenderingEnvironment(
   view: BaseView,
   visualPath: string,
-): { ok: true; value: string } | { ok: false; detail: string } {
+): { ok: true; value: RenderingEnvironment } | { ok: false; detail: string } {
   const sections = view.sections(visualPath);
   const lookup = sections ? findSection(sections, 'rendering-environment') : { ok: false as const, detail: 'not_found' as const };
   if (!lookup.ok) return { ok: false, detail: 'no_rendering_environment_section' };
@@ -79,15 +92,24 @@ function extractDeclaredEnvironment(
   const slice = new TextDecoder().decode(
     bytes.subarray(lookup.heading.startByte, lookup.heading.endByte),
   );
+  const found: Record<string, string> = {};
   for (const line of slice.split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:[-*]\s+)?(?:\*\*)?environment(?:\*\*)?\s*:\s*(.+?)\s*$/i);
+    const m = line.match(/^\s*(?:[-*]\s+)?(?:\*\*)?(environment|browser|fonts|platform)(?:\*\*)?\s*:\s*(.+?)\s*$/i);
     if (m) {
-      let v = m[1].trim();
-      if (v.startsWith('`') && v.endsWith('`') && v.length >= 2) v = v.slice(1, -1).trim();
-      return { ok: true, value: v };
+      const key = m[1].toLowerCase();
+      if (!(key in found)) found[key] = unquoteEnvValue(m[2]);
     }
   }
-  return { ok: false, detail: 'no_environment_line' };
+  if (!found.environment) return { ok: false, detail: 'no_environment_line' };
+  return {
+    ok: true,
+    value: {
+      environment: found.environment,
+      browser: found.browser ?? null,
+      fonts: found.fonts ?? null,
+      platform: found.platform ?? null,
+    },
+  };
 }
 
 function evaluateEntry(
@@ -132,15 +154,15 @@ function evaluateEntry(
     if (!entry.rendering_environment) {
       return { bound: false, reason: 'ui_rendering_environment_missing', detail: 'field_missing' };
     }
-    const declared = extractDeclaredEnvironment(view, resolved.doc.path);
+    const declared = extractRenderingEnvironment(view, resolved.doc.path);
     if (!declared.ok) {
       return { bound: false, reason: 'ui_rendering_environment_missing', detail: declared.detail };
     }
-    if (entry.rendering_environment.trim() !== declared.value) {
+    if (entry.rendering_environment.trim() !== declared.value.environment) {
       return {
         bound: false,
         reason: 'ui_rendering_environment_mismatch',
-        detail: `declared=${declared.value}`,
+        detail: `declared=${declared.value.environment}`,
       };
     }
   }
