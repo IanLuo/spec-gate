@@ -14,7 +14,7 @@ Usage:
   spec-gate --version
   spec-gate pointers --base <ref> [--repo <path>] [--json]
   spec-gate matrix --base <ref> --head <ref> [--repo <path>] [--json]
-  spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--json]
+  spec-gate verify --base <ref> --head <ref> --out <dir> [--repo <path>] [--not-impacted <file>] [--jobs <n>] [--json]
   spec-gate publish --out <dir> [--repo <path>] [--remote origin] [--branch verification-records] [--json]
 
 Exit codes:
@@ -23,12 +23,12 @@ Exit codes:
   2  could not run (bad arguments, not a git repo, bad ref, manifest parse error, merge conflict, existing run.json, invalid --not-impacted file, write failure; publish: missing/invalid run dir or log, evidence already on branch, remote/fetch failure, rejected push)
 `;
 
-type ValueFlag = '--base' | '--head' | '--repo' | '--out' | '--not-impacted' | '--remote' | '--branch';
+type ValueFlag = '--base' | '--head' | '--repo' | '--out' | '--not-impacted' | '--remote' | '--branch' | '--jobs';
 
 const COMMAND_FLAGS: Record<string, Set<string>> = {
   pointers: new Set(['--base', '--repo', '--json']),
   matrix: new Set(['--base', '--head', '--repo', '--json']),
-  verify: new Set(['--base', '--head', '--repo', '--out', '--not-impacted', '--json']),
+  verify: new Set(['--base', '--head', '--repo', '--out', '--not-impacted', '--jobs', '--json']),
   publish: new Set(['--repo', '--out', '--remote', '--branch', '--json']),
 };
 
@@ -40,6 +40,7 @@ const VALUE_FLAGS: readonly ValueFlag[] = [
   '--not-impacted',
   '--remote',
   '--branch',
+  '--jobs',
 ];
 
 interface ParsedArgs {
@@ -51,6 +52,7 @@ interface ParsedArgs {
   notImpacted?: string;
   remote?: string;
   branch?: string;
+  jobs?: number;
   json: boolean;
 }
 
@@ -116,6 +118,13 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (name === '--not-impacted') out.notImpacted = value;
     else if (name === '--remote') out.remote = value;
     else if (name === '--branch') out.branch = value;
+    else if (name === '--jobs') {
+      const n = /^[0-9]+$/.test(value) ? Number(value) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) {
+        throw new UsageError(`invalid --jobs value: ${value} (expected integer >= 1)`);
+      }
+      out.jobs = n;
+    }
   }
   if (command !== 'publish' && !out.base) throw new UsageError('--base <ref> is required');
   if ((command === 'matrix' || command === 'verify') && !out.head) {
@@ -145,7 +154,7 @@ function printJson(value: unknown): void {
   process.stdout.write(JSON.stringify(value, null, 2) + '\n');
 }
 
-function main(argv: string[]): number {
+async function main(argv: string[]): Promise<number> {
   let args: ParsedArgs;
   try {
     args = parseArgs(argv);
@@ -216,12 +225,13 @@ function main(argv: string[]): number {
   if (args.command === 'verify') {
     const headRef = args.head!;
     try {
-      const { record, exitCode } = verify({
+      const { record, exitCode } = await verify({
         repo,
         baseRef,
         headRef,
         outDir: args.out!,
         notImpactedPath: args.notImpacted,
+        jobs: args.jobs,
       });
       if (args.json) printJson(record);
       else process.stdout.write(formatVerifyHuman(record));
@@ -251,7 +261,7 @@ function main(argv: string[]): number {
 }
 
 if (import.meta.main) {
-  process.exit(main(process.argv.slice(2)));
+  process.exit(await main(process.argv.slice(2)));
 }
 
 export { main };
