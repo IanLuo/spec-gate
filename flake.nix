@@ -5,7 +5,8 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
+      # Only systems where the build and Bun hash have been verified.
+      systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
       bunVersion = "1.5.0";
@@ -13,10 +14,6 @@
         aarch64-darwin = {
           asset = "bun-darwin-aarch64";
           hash = "sha256-8ZTCyXwYzzseVbW+hrzG8x2PthThltomaYbfRAJ+bmc=";
-        };
-        x86_64-darwin = {
-          asset = "bun-darwin-x64";
-          hash = "sha256-AvwRv4SuT8D/i2PnRPTiVZmidxCeFE9lsOL0kbyeKdU=";
         };
         aarch64-linux = {
           asset = "bun-linux-aarch64";
@@ -52,6 +49,10 @@
           sourceRoot = "unpack";
           dontStrip = true;
           dontFixup = !pkgs.stdenv.hostPlatform.isLinux;
+          # auto-patchelf needs pyelftools; nixpkgs' python3.withPackages env
+          # does not expose its site-packages to the env's python on Linux.
+          PYTHONPATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+            "${pkgs.python3.withPackages (ps: [ ps.pyelftools ])}/${pkgs.python3.sitePackages}";
           installPhase = ''
             mkdir -p $out/bin
             install -m 0755 ${info.asset}/bun $out/bin/bun
@@ -70,7 +71,10 @@
             buildPhase = ''
               export HOME=$TMPDIR
               export BUN_INSTALL_CACHE_DIR=$TMPDIR/bun-cache
-              bun install --frozen-lockfile --ignore-scripts
+              # Production deps only: devDependencies include platform-specific
+              # native packages (typescript), which would make the FOD hash
+              # differ per system. The production deps are pure JS.
+              bun install --frozen-lockfile --ignore-scripts --production
             '';
             installPhase = ''
               mkdir -p $out
@@ -78,7 +82,7 @@
             '';
             outputHashMode = "recursive";
             outputHashAlgo = "sha256";
-            outputHash = "sha256-dBb6CybHSAw8XFH83GD65thI7j5bB6SPPomLs4E0UsA=";
+            outputHash = "sha256-D0h/2pH4RKpPh5F3U3hpjQ5EbG1L6b/hiv0d959/KPk=";
           };
         in
         pkgs.stdenvNoCC.mkDerivation {

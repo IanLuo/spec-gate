@@ -379,4 +379,4 @@ nix build                # ./result/bin/spec-gate
 nix run . -- --version
 ```
 
-The flake pins the official Bun 1.5.0 release binaries by SHA-256 per platform (nixpkgs unstable carried 1.4.5).
+The flake pins the official Bun 1.5.0 release binaries by SHA-256 per platform (nixpkgs unstable carried 1.4.5). Supported systems are `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`. The dependency FOD installs production dependencies only, so its hash is the same on every system.
