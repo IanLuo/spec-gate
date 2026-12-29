@@ -1,0 +1,26 @@
+{
+  "name": "spec-gate",
+  "version": "0.1.0",
+  "description": "Deterministic verification gate CLI for locked specs (specs-artifact v1 / verification-protocol v1)",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "spec-gate": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "bun build --compile --outfile spec-gate src/cli.ts"
+  },
+  "dependencies": {
+    "commonmark": "0.31.2",
+    "github-slugger": "2.0.0",
+    "smol-toml": "1.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "@types/commonmark": "0.27.10",
+    "typescript": "7.1.2"
+  }
+}

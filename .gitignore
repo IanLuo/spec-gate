@@ -1,0 +1,5 @@
+node_modules/
+spec-gate
+.DS_Store
+result
+result-*
